@@ -1,0 +1,164 @@
+name: Build Bookmarklet IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build .ipa
+    runs-on: macos-14
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select Xcode version
+        run: |
+          ls /Applications | grep Xcode
+          sudo xcode-select -s /Applications/Xcode_15.4.app/Contents/Developer || \
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen
+          xcodegen --version
+
+      - name: Install ldid
+        run: |
+          brew install ldid 2>/dev/null || true
+          which ldid || echo "ldid not available, will use codesign"
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
+          ls -la Bookmarklet.xcodeproj/
+
+      - name: Build app (unsigned)
+        run: |
+          xcodebuild \
+            -project Bookmarklet.xcodeproj \
+            -scheme Bookmarklet \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS="arm64" \
+            -quiet \
+            build || \
+          xcodebuild \
+            -project Bookmarklet.xcodeproj \
+            -scheme Bookmarklet \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS="arm64"
+
+      - name: Locate built .app
+        id: locate_app
+        run: |
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          if [ -z "$APP_PATH" ]; then
+            echo "❌ No .app found"
+            ls -la build/Build/Products/Release-iphoneos/
+            exit 1
+          fi
+          echo "APP_PATH=$APP_PATH" >> $GITHUB_OUTPUT
+          echo "APP_NAME=$(basename $APP_PATH)" >> $GITHUB_OUTPUT
+          echo "✅ Found: $APP_PATH"
+
+      - name: Build Widget Extension (if exists)
+        id: build_widget
+        continue-on-error: true
+        run: |
+          xcodebuild \
+            -project Bookmarklet.xcodeproj \
+            -scheme BookmarkletWidgets \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS="arm64" 2>/dev/null || echo "Widget extension not built (may not exist)"
+
+      - name: Embed Widget Extension (if built)
+        continue-on-error: true
+        run: |
+          APP_PATH="${{ steps.locate_app.outputs.APP_PATH }}"
+          WIDGET_APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.appex" | head -1)
+          if [ -n "$WIDGET_APP" ] && [ -d "$APP_PATH/PlugIns" ]; then
+            cp -R "$WIDGET_APP" "$APP_PATH/PlugIns/"
+            echo "✅ Embedded widget extension"
+          else
+            echo "⚠️ No widget extension to embed"
+          fi
+
+      - name: Package IPA
+        run: |
+          APP_PATH="${{ steps.locate_app.outputs.APP_PATH }}"
+          APP_NAME="${{ steps.locate_app.outputs.APP_NAME }}"
+          APP_BASE="${APP_NAME%.app}"
+          
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          
+          # Remove old IPA if exists
+          rm -f "${APP_BASE}.ipa"
+          
+          # Zip to IPA
+          zip -r -q "${APP_BASE}.ipa" Payload/
+          
+          ls -lh "${APP_BASE}.ipa"
+          echo "IPA_NAME=${APP_BASE}.ipa" >> $GITHUB_OUTPUT
+
+      - name: Get version info
+        id: version
+        run: |
+          if [ -f Sources/Info.plist ]; then
+            VER=$(plutil -extract CFBundleShortVersionString raw Sources/Info.plist 2>/dev/null || echo "0.0.0")
+            BUILD=$(plutil -extract CFBundleVersion raw Sources/Info.plist 2>/dev/null || echo "0")
+          else
+            VER="0.0.0"
+            BUILD="0"
+          fi
+          echo "VERSION=$VER" >> $GITHUB_OUTPUT
+          echo "BUILD=$BUILD" >> $GITHUB_OUTPUT
+          echo "DATE=$(date +%Y%m%d-%H%M%S)" >> $GITHUB_OUTPUT
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bookmarklet-${{ steps.version.outputs.VERSION }}-${{ steps.version.outputs.BUILD }}-${{ steps.version.outputs.DATE }}
+          path: "*.ipa"
+          retention-days: 30
+          compression-level: 0
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_number }}
+          path: |
+            build/
+            *.log
+          retention-days: 7
